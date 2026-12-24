@@ -62,14 +62,12 @@ static void texture_rgba_renderer_plugin_handle_method_call(
       fl_texture_registrar_unregister_texture(self->texture_registrar, FL_TEXTURE(texture_rgba));
       texture_rgba_terminate(texture_rgba);
       g_renderer_map.erase(key);
-      // The next frame drawn in this window frees the GL texture and the frame
-      // buffers. If none is drawn, the timer still frees the buffers, late
-      // enough for an upload in progress on the raster thread to finish.
+      // A frame not yet handed to Flutter is freed here. The last one handed
+      // over may still be in an upload on the raster thread, which is a
+      // separate thread since Flutter 3.32, so that one and the GL texture wait
+      // for the next frame drawn in this window.
+      texture_rgba_free_pending(texture_rgba);
       g_async_queue_push(texture_rgba->closed_textures, texture_rgba);
-      g_timeout_add_seconds(10, [](gpointer data) -> gboolean {
-        texture_rgba_free_buffers(TEXTURE_RGBA(data));
-        return G_SOURCE_REMOVE;
-      }, texture_rgba);
     }
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(fl_value_new_bool(true)));
   }

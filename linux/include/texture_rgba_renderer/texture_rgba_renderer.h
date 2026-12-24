@@ -62,6 +62,15 @@ static void texture_rgba_free_buffers(TextureRgba* self) {
   g_mutex_unlock(&self->mutex);
 }
 
+// After terminate, no new frame becomes pending.
+static void texture_rgba_free_pending(TextureRgba* self) {
+  g_mutex_lock(&self->mutex);
+  delete[] self->buffer;
+  self->buffer = nullptr;
+  g_atomic_int_set(&self->buffer_ready, FALSE);
+  g_mutex_unlock(&self->mutex);
+}
+
 // Raster thread only: the base class deletes its GL texture on dispose, which
 // does nothing unless the context that made the texture is current.
 static void texture_rgba_dispose_closed(GAsyncQueue* closed_textures) {
