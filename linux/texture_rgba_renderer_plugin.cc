@@ -19,6 +19,7 @@ struct _TextureRgbaRendererPlugin
 {
   GObject parent_instance;
   FlTextureRegistrar *texture_registrar;
+  GAsyncQueue *closed_textures;
 };
 
 G_DEFINE_TYPE(TextureRgbaRendererPlugin, texture_rgba_renderer_plugin, g_object_get_type())
@@ -42,7 +43,7 @@ static void texture_rgba_renderer_plugin_handle_method_call(
     }
     else
     {
-      TextureRgba* texture_rgba = texture_rgba_new(self->texture_registrar);
+      TextureRgba* texture_rgba = texture_rgba_new(self->texture_registrar, self->closed_textures);
       auto texture_id = reinterpret_cast<int64_t>(FL_TEXTURE(texture_rgba));
       texture_rgba->texture_id = texture_id;
       g_renderer_map.insert(std::make_pair(key, texture_rgba));
@@ -57,9 +58,16 @@ static void texture_rgba_renderer_plugin_handle_method_call(
     int64_t key = fl_value_get_int(fl_value_lookup_string(args, "key"));
     if (g_renderer_map.find(key) != g_renderer_map.end())
     {
-      fl_texture_registrar_unregister_texture(self->texture_registrar, FL_TEXTURE(g_renderer_map[key]));
-      texture_rgba_terminate(g_renderer_map[key]);
+      TextureRgba *texture_rgba = g_renderer_map[key];
+      fl_texture_registrar_unregister_texture(self->texture_registrar, FL_TEXTURE(texture_rgba));
+      texture_rgba_terminate(texture_rgba);
       g_renderer_map.erase(key);
+      // A frame not yet handed to Flutter is freed here. The last one handed
+      // over may still be in an upload on the raster thread, which is a
+      // separate thread since Flutter 3.32, so that one and the GL texture wait
+      // for the next frame drawn in this window.
+      texture_rgba_free_pending(texture_rgba);
+      g_async_queue_push(texture_rgba->closed_textures, texture_rgba);
     }
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(fl_value_new_bool(true)));
   }
@@ -104,6 +112,7 @@ static void texture_rgba_renderer_plugin_handle_method_call(
 
 static void texture_rgba_renderer_plugin_dispose(GObject *object)
 {
+  g_clear_pointer(&TEXTURE_RGBA_RENDERER_PLUGIN(object)->closed_textures, g_async_queue_unref);
   G_OBJECT_CLASS(texture_rgba_renderer_plugin_parent_class)->dispose(object);
 }
 
@@ -112,7 +121,10 @@ static void texture_rgba_renderer_plugin_class_init(TextureRgbaRendererPluginCla
   G_OBJECT_CLASS(klass)->dispose = texture_rgba_renderer_plugin_dispose;
 }
 
-static void texture_rgba_renderer_plugin_init(TextureRgbaRendererPlugin *self) {}
+static void texture_rgba_renderer_plugin_init(TextureRgbaRendererPlugin *self)
+{
+  self->closed_textures = g_async_queue_new();
+}
 
 static void method_call_cb(FlMethodChannel *channel, FlMethodCall *method_call,
                            gpointer user_data)

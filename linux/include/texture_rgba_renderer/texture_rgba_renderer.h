@@ -24,6 +24,8 @@ struct _TextureRgba
   gboolean terminated = FALSE;
   gint32 video_width = 0;
   gint32 video_height = 0;
+  // Closed textures of this window, emptied by its raster thread.
+  GAsyncQueue *closed_textures = nullptr;
   GMutex mutex;
 };
 
@@ -50,6 +52,36 @@ static gboolean texture_rgba_is_terminate(TextureRgba* self) {
   return g_atomic_int_get(&self->terminated);
 }
 
+static void texture_rgba_free_buffers(TextureRgba* self) {
+  g_mutex_lock(&self->mutex);
+  delete[] self->buffer;
+  self->buffer = nullptr;
+  g_atomic_int_set(&self->buffer_ready, FALSE);
+  delete[] self->prior_buffer;
+  self->prior_buffer = nullptr;
+  g_mutex_unlock(&self->mutex);
+}
+
+// After terminate, no new frame becomes pending.
+static void texture_rgba_free_pending(TextureRgba* self) {
+  g_mutex_lock(&self->mutex);
+  delete[] self->buffer;
+  self->buffer = nullptr;
+  g_atomic_int_set(&self->buffer_ready, FALSE);
+  g_mutex_unlock(&self->mutex);
+}
+
+// Raster thread only: the base class deletes its GL texture on dispose, which
+// does nothing unless the context that made the texture is current.
+static void texture_rgba_dispose_closed(GAsyncQueue* closed_textures) {
+  while (gpointer closed = g_async_queue_try_pop(closed_textures)) {
+    texture_rgba_free_buffers(TEXTURE_RGBA(closed));
+    // The small object itself is kept: the video thread may still hold a raw
+    // pointer to it, and only reads `terminated` through that.
+    g_object_run_dispose(G_OBJECT(closed));
+  }
+}
+
 static gboolean texture_rgba_copy_pixels(FlPixelBufferTexture* texture,
                           const uint8_t** out_buffer,
                           uint32_t* width,
@@ -58,6 +90,7 @@ static gboolean texture_rgba_copy_pixels(FlPixelBufferTexture* texture,
   TextureRgba *self = TEXTURE_RGBA(texture);
   // This method is called on Render Thread. Be careful with your
   // cross-thread operation.
+  texture_rgba_dispose_closed(self->closed_textures);
   g_mutex_lock(&self->mutex);
   // @width and @height are initially stored the canvas size in Flutter.
   // You must prepare your pixel buffer in RGBA format.
@@ -80,6 +113,7 @@ static gboolean texture_rgba_copy_pixels(FlPixelBufferTexture* texture,
     *width = g_atomic_int_get(&self->video_width);
     *height = g_atomic_int_get(&self->video_height);
     self->prior_buffer = (uint8_t *)buffer;
+    self->buffer = nullptr;
     g_atomic_int_set(&self->buffer_ready, FALSE);
     g_mutex_unlock(&self->mutex);
     return TRUE;
@@ -129,10 +163,11 @@ static gboolean texture_rgba_copy_pixels(FlPixelBufferTexture* texture,
 //   return TRUE;
 // }
 
-static TextureRgba *texture_rgba_new(FlTextureRegistrar* registrar)
+static TextureRgba *texture_rgba_new(FlTextureRegistrar* registrar, GAsyncQueue* closed_textures)
 {
   auto texture = TEXTURE_RGBA(g_object_new(texture_rgba_get_type(), nullptr));
   texture->texture_registrar = registrar;
+  texture->closed_textures = g_async_queue_ref(closed_textures);
   g_mutex_init(&texture->mutex);
   return texture;
 }
